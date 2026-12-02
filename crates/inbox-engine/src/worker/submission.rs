@@ -48,8 +48,15 @@ impl Worker {
         d: &Draft,
         check: Option<(&str, bool)>,
     ) -> Result<Outgoing> {
+        let (frozen, sender) = self.prepare_submission(d, check.is_some())?;
+        let id = self.store.hold(d, frozen, &sender.name, &sender.address, now(), check, 10_000)?;
+        self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
+        Ok(self.store.outgoing(id)?)
+    }
+
+    pub(super) fn prepare_submission(&self, d: &Draft, send_check: bool) -> Result<(inbox_mail::Frozen, s::SendAs)> {
         // No sign-in here: the server that has one checks what it is given.
-        let elsewhere = check.is_none() && self.sends_elsewhere(&d.account);
+        let elsewhere = !send_check && self.sends_elsewhere(&d.account);
         if self.google_config(&d.account)?.is_some() {
             self.require_mail_writes(&d.account)?;
         }
@@ -65,18 +72,15 @@ impl Worker {
             )));
         }
         let sender = self.store.select_from(&d.account, d.from.as_deref(), &[])?;
-        let (name, addr) = (sender.name, sender.address);
         // Date in the person's zone now, as every desktop client writes it.
         let clock = inbox_core::LocalClock::now();
         let files = self.out_files(d)?;
         // A Message-ID of the send's own (round 13: not the draft's, which a phone could send
         // too: the check of an uncertain send knows ours by it), and never the draft's revision
         // marker (freeze_at adds none).
-        let f = inbox_mail::freeze_at(d, &name, &addr, clock.now_ms, clock.offset_s, &files).ok_or(Fault::Invalid)?;
+        let f = inbox_mail::freeze_at(d, &sender.name, &sender.address, clock.now_ms, clock.offset_s, &files).ok_or(Fault::Invalid)?;
         self.check_raw(&d.account, f.raw.len())?;
-        let id = self.store.hold(d, f, &name, &addr, now(), check, 10_000)?;
-        self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
-        Ok(self.store.outgoing(id)?)
+        Ok((f, sender))
     }
 }
 

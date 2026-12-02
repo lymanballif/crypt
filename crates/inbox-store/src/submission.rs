@@ -2,6 +2,11 @@ use crate::{Error, Result, Store};
 use inbox_mail::{Draft, Fields, Frozen, Origin};
 use rusqlite::{OptionalExtension, params};
 pub use inbox_api::mail::{DraftRow, Outgoing, OutgoingChange, Waiting};
+enum SendTime {
+    HeldUntil(i64),
+    ScheduledFor(i64),
+}
+
 pub struct Payload {
     pub status: Outgoing,
     pub draft: Draft,
@@ -324,6 +329,19 @@ impl Store {
         check: Option<(&str, bool)>,
         hold_ms: i64,
     ) -> Result<i64> {
+        self.enqueue(d, f, name, from, check, SendTime::HeldUntil(now + hold_ms))
+    }
+
+    /// Freeze the schedule and remove its draft in the same commit.
+    pub fn schedule_draft(&mut self, d: &Draft, f: Frozen, name: &str, from: &str, at_ms: i64) -> Result<i64> {
+        self.enqueue(d, f, name, from, None, SendTime::ScheduledFor(at_ms))
+    }
+
+    fn enqueue(&mut self, d: &Draft, f: Frozen, name: &str, from: &str, check: Option<(&str, bool)>, when: SendTime) -> Result<i64> {
+        let (state, due, scheduled_ms) = match when {
+            SendTime::HeldUntil(due) => ("held", due, None),
+            SendTime::ScheduledFor(at) => ("scheduled", at, Some(at)),
+        };
         let tx = self.db.transaction()?;
         if check.is_none()
             && tx.execute(
@@ -333,7 +351,11 @@ impl Store {
         {
             return Err(Error::Invalid("stale draft"));
         }
-        tx.execute("INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,check_to,reply) VALUES(?1,'held',?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![d.account,now+hold_ms,f.mid,json(d)?,f.raw,json(&f.envelope)?,from,name,check.map(|v|v.0),check.is_some_and(|v|v.1)])?;
+        tx.execute(
+            "INSERT INTO submission(a,state,due,scheduled_ms,mid,draft,raw,envelope,sender,name,check_to,reply)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![d.account, state, due, scheduled_ms, f.mid, json(d)?, f.raw, json(&f.envelope)?, from, name, check.map(|v| v.0), check.is_some_and(|v| v.1)],
+        )?;
         let id = tx.last_insert_rowid();
         // A continued provider draft loses its server copy once the provider accepts this one.
         if check.is_none() {
@@ -365,7 +387,7 @@ impl Store {
         )?)
     }
     pub fn outgoing_list(&self, a: &str) -> Result<Vec<Outgoing>> {
-        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain','unconfirmed') OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state IN ('held','scheduled','submitting','uncertain','unconfirmed') OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
     }
     pub fn undo_send(&mut self, id: i64, _now: i64) -> Result<Draft> {
         let tx = self.db.transaction()?;

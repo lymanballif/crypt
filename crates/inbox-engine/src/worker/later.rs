@@ -153,10 +153,10 @@ impl Worker {
         if d.revision != revision {
             return Err(Fault::Stale);
         }
-        let o = self.freeze_submission(&d, None)?;
-        self.store.schedule_submission(o.id, at_ms)?;
+        let (frozen, sender) = self.prepare_submission(&d, false)?;
+        let op = self.store.schedule_draft(&d, frozen, &sender.name, &sender.address, at_ms)?;
         self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
-        Ok(Answer::Submission(self.explained(self.store.outgoing(o.id)?)))
+        Ok(Answer::Submission(self.explained(self.store.outgoing(op)?)))
     }
     pub(super) fn reschedule(&mut self, op: i64, at_ms: i64) -> Result<Answer> {
         if at_ms <= submission::now() + 10_000 {
