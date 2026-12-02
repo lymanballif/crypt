@@ -59,19 +59,40 @@ impl Store {
     /// The server has revision `rev`: its copy is `server` holding `entry`. The copy it
     /// replaced, if another message, is gone from the server: gone here too.
     pub fn draft_saved(&mut self, id: &str, a: &str, server: &str, entry: &str, rev: i64, now: i64) -> Result<()> {
-        let old: Option<String> = self.db.query_row("SELECT entry FROM draft_remote WHERE id=?1", [id], |r| r.get(0)).optional()?.flatten();
-        let local = self.db.query_row("SELECT EXISTS(SELECT 1 FROM compose_draft WHERE id=?1) OR EXISTS(SELECT 1 FROM discarded_draft WHERE id=?1)", [id], |r| r.get::<_, bool>(0))?;
-        self.db.execute("UPDATE draft_remote SET server=?2,entry=?3,saved_rev=?4,saved_ms=?5,state='saved',attempt=0,next_ms=NULL,reason=NULL,remote_ms=NULL,force=0 WHERE id=?1", params![id, server, entry, rev, now])?;
-        if local {
-            // The continuation is our copy now; the look of a provider draft it began as stays.
-            self.db.execute("INSERT INTO draft_continues(id,a,entry) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET a=excluded.a,entry=excluded.entry", params![id, a, entry])?;
+        let tx = self.db.transaction()?;
+        let old: Option<String> = tx.query_row("SELECT entry FROM draft_remote WHERE id=?1", [id], |r| r.get(0)).optional()?.flatten();
+        let (active, undo_until): (bool, Option<i64>) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM compose_draft WHERE id=?1), (SELECT until_ms FROM discarded_draft WHERE id=?1)",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // Sending moves the editable draft into the outbox. If its upload was
+        // still running, enqueue could not attach this server copy to the send.
+        let pending_send: Option<i64> = if active || undo_until.is_some() {
+            None
         } else {
-            // Sent or discarded while this write was on its way: the copy goes now.
-            self.db.execute("INSERT OR REPLACE INTO draft_cleanup VALUES(?1,?2,?3,NULL)", params![a, entry, now])?;
+            tx.query_row(
+                "SELECT id FROM submission WHERE a=?1 AND check_to IS NULL
+                 AND state IN ('held','scheduled','submitting','uncertain','unconfirmed','rejected')
+                 AND (state!='rejected' OR instr(coalesce(failure,''),'MaybeSentElsewhere')>0)
+                 AND json_extract(draft,'$.id')=?2 ORDER BY id DESC LIMIT 1",
+                params![a, id], |r| r.get(0),
+            ).optional()?
+        };
+        tx.execute("UPDATE draft_remote SET server=?2,entry=?3,saved_rev=?4,saved_ms=?5,state='saved',attempt=0,next_ms=NULL,reason=NULL,remote_ms=NULL,force=0 WHERE id=?1", params![id, server, entry, rev, now])?;
+        if active || undo_until.is_some() || pending_send.is_some() {
+            // Undo restores this continuation and cancels its cleanup.
+            tx.execute("INSERT INTO draft_continues(id,a,entry) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET a=excluded.a,entry=excluded.entry", params![id, a, entry])?;
+        }
+        if !active {
+            tx.execute("INSERT OR REPLACE INTO draft_cleanup(a,entry,due,after_op) VALUES(?1,?2,?3,?4)", params![a, entry, undo_until.unwrap_or(now), pending_send])?;
         }
         if let Some(old) = old.filter(|o| o != entry) {
-            self.ingest_target(a, vec![inbox_source::Change::RemoveEntry(old)])?;
+            Self::apply_changes(&tx, a, vec![inbox_source::Change::RemoveEntry(old)])?;
+            if self.indexed {
+                Self::publish(&tx, true)?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
     pub fn draft_state(&self, id: &str, state: &str, reason: Option<&str>, remote_ms: Option<i64>, next_ms: Option<i64>) -> Result<()> {
@@ -96,6 +117,85 @@ impl Store {
         self.db.execute("DELETE FROM compose_draft WHERE id=?1", [id])?;
         self.db.execute("DELETE FROM draft_continues WHERE id=?1", [id])?;
         self.db.execute("UPDATE draft_remote SET state='sent' WHERE id=?1", [id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Result<(std::path::PathBuf, Store)> {
+        let dir = std::env::temp_dir().join(format!("crypt-draft-cleanup-{}", inbox_mail::new_id()));
+        let mut store = Store::create(&dir, None, true)?;
+        store.init_outbox()?;
+        store.init_submissions()?;
+        store.init_attachments()?;
+        store.init_search()?;
+        store.enable_projection(0)?;
+        store.db.execute("INSERT INTO accounts VALUES(?1,?1,'imap',?1,'me@example.test',0,'labels',0)", ["work"])?;
+        Ok((dir, store))
+    }
+
+    fn draft() -> Result<inbox_mail::Draft> {
+        let mut d = inbox_mail::make_draft("work", &[], inbox_mail::Mode::New, None).ok_or(Error::Invalid("test draft"))?;
+        d.fields.to.push("reader@example.test".into());
+        d.fields.subject = "Send tomorrow".into();
+        Ok(d)
+    }
+
+    #[test]
+    fn discard_during_first_server_save_honors_undo_deadline() -> Result<()> {
+        let (dir, mut store) = profile()?;
+        let account = "work";
+        for (entry, undo) in [("restored", true), ("discarded", false)] {
+            let draft = draft()?;
+            store.save_new_draft(&draft)?;
+            store.draft_save_begin(&draft.id, account, "mid@example.test", None)?;
+            store.discard_draft_at(&draft.id, draft.revision, 100_000)?;
+            // The provider acknowledges the first upload after the person pressed Discard.
+            store.draft_saved(&draft.id, account, entry, entry, draft.revision, 101_000)?;
+            assert!(store.draft_cleanup_due(account, 109_999)?.is_empty());
+            if undo {
+                store.undo_discard(&draft.id, draft.revision, 109_999)?;
+                assert!(store.draft_cleanup_due(account, 110_000)?.is_empty());
+                assert_eq!(store.continued_entry(&draft.id)?.as_deref(), Some(entry));
+            } else {
+                assert_eq!(store.draft_cleanup_due(account, 110_000)?, [entry]);
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn late_upload_survives_undo_and_is_cleaned_after_acceptance() -> Result<()> {
+        let (dir, mut store) = profile()?;
+        let draft = draft()?;
+        let account = &draft.account;
+        let entry = "server-draft";
+        let freeze = || inbox_mail::freeze(&draft, "Me", "me@example.test").ok_or(Error::Invalid("test message"));
+        store.save_new_draft(&draft)?;
+        store.draft_save_begin(&draft.id, account, "draft@example.test", None)?;
+        let op = store.hold(&draft, freeze()?, "Me", "me@example.test", 100_000, None, 10_000)?;
+        store.schedule_submission(op, 200_000)?;
+        store.draft_saved(&draft.id, account, entry, entry, draft.revision, 101_000)?;
+        assert_eq!(store.submission_copies(op)?.0, [entry]);
+        assert!(store.draft_cleanup_due(account, 102_000)?.is_empty());
+
+        let restored = store.undo_send(op, 103_000)?;
+        assert_eq!(restored, draft);
+        assert_eq!(store.continued_entry(&draft.id)?.as_deref(), Some(entry));
+        assert!(store.draft_cleanup_due(account, 200_000)?.is_empty());
+
+        let next = store.hold(&restored, freeze()?, "Me", "me@example.test", 210_000, None, 10_000)?;
+        assert!(store.claim_submission(next, 220_000)?);
+        assert!(store.draft_cleanup_due(account, 220_000)?.is_empty());
+        store.accepted(next, None, "accepted-thread", "", "none", 220_001)?;
+        assert_eq!(store.draft_cleanup_due(account, 220_001)?, [entry]);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
