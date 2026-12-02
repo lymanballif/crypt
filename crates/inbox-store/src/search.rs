@@ -104,42 +104,24 @@ fn age_ms(v: &str) -> Option<i64> {
 /// Split a query like Gmail's: quoted phrases, operator:value (value may be quoted), and words.
 pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
     let mut p = Parsed::default();
-    let mut tokens: Vec<(String, bool)> = vec![];
-    let chars: Vec<char> = q.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_whitespace() {
-            i += 1;
-            continue;
-        }
-        let mut tok = String::new();
-        let mut quoted = false;
-        while i < chars.len() && !chars[i].is_whitespace() {
-            if chars[i] == '"' {
-                quoted = true;
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    tok.push(chars[i]);
-                    i += 1;
-                }
-                i += 1;
-            } else {
-                tok.push(chars[i]);
-                i += 1;
+    let mut in_quotes = false;
+    let tokens: Vec<&str> = q
+        .split(|c: char| {
+            if c == '"' {
+                in_quotes = !in_quotes;
             }
-        }
-        if !tok.is_empty() {
-            tokens.push((tok, quoted));
-        }
-    }
+            !in_quotes && c.is_whitespace()
+        })
+        .filter(|t| !t.trim_matches('"').is_empty())
+        .collect();
     let last = tokens.len().saturating_sub(1);
     let typing = !q.ends_with(char::is_whitespace) && !q.ends_with('"');
     // "a OR b" (upper case, as Gmail): the next text part joins the one before with OR.
     let mut or_next = false;
-    for (n, (tok, quoted)) in tokens.into_iter().enumerate() {
-        if !quoted && tok == "OR" && n != last {
+    for (n, raw) in tokens.into_iter().enumerate() {
+        if raw == "OR" && n != last {
             if p.order.is_empty() {
-                p.rejected.push((tok, "orNeedsText"));
+                p.rejected.push((raw.to_owned(), "orNeedsText"));
             } else {
                 or_next = true;
             }
@@ -147,9 +129,11 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
         }
         let joined = std::mem::take(&mut or_next);
         let before = (p.terms.len(), p.filters.from.len(), p.filters.to.len(), p.filters.subject.len());
-        let op = (!quoted || tok.contains(':')).then(|| tok.split_once(':')).flatten().filter(|(k, v)| !v.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'));
+        // Only an unquoted field name introduces an operator.
+        let op = raw.split_once(':').filter(|(k, v)| !v.trim_matches('"').is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'));
+        let tok = raw.replace('"', "");
         if let Some((k, v)) = op {
-            let v = v.trim_matches('"').to_string();
+            let v = v.replace('"', "");
             let f = &mut p.filters;
             match k.to_ascii_lowercase().as_str() {
                 "from" => f.from.push(v.to_lowercase()),
@@ -211,6 +195,7 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
             continue;
         }
         p.words.push(tok.clone());
+        let quoted = raw.contains('"');
         let prefix = n == last && typing && !quoted;
         p.order.push((Part::Term, p.terms.len(), joined));
         p.terms.push((tok, quoted, prefix));
@@ -464,7 +449,7 @@ impl Store {
         }
         for v in &f.mailbox {
             let known: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM collections WHERE lower(name)=?1 OR lower(name) LIKE ?1||'/%')",
+                "SELECT EXISTS(SELECT 1 FROM collections WHERE instr(lower(name)||'/',?1||'/')=1)",
                 [v],
                 |r| r.get(0),
             )?;
@@ -485,7 +470,7 @@ impl Store {
             args.push(Value::Text(v.clone()));
             let n = args.len();
             cond.push(format!(
-                "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box) WHERE (m2.a,m2.entry)=(e.a,e.id) AND (lower(b.name)=?{n} OR lower(b.name) LIKE ?{n}||'/%'{}))",
+                "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box) WHERE (m2.a,m2.entry)=(e.a,e.id) AND (instr(lower(b.name)||'/',?{n}||'/')=1{}))",
                 role.map(|r| format!(" OR b.role='{r}'")).unwrap_or_default()
             ));
         }
@@ -784,4 +769,17 @@ pub fn ranges(text: &str, words: &[String]) -> Vec<(usize, usize)> {
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_operator_is_a_phrase() {
+        let p = parse(r#""is:unread" from:"Ana Lee""#, 0, 0);
+        assert_eq!(p.filters.unread, None);
+        assert_eq!(p.terms, [("is:unread".to_owned(), true, false)]);
+        assert_eq!(p.filters.from, ["ana lee"]);
+    }
 }

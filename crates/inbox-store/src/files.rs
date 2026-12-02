@@ -70,7 +70,7 @@ impl Store {
                     cond.push(if s { "e.starred" } else { "NOT e.starred" }.to_string());
                 }
                 for v in &f.mailbox {
-                    let known: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM collections WHERE lower(name)=?1 OR lower(name) LIKE ?1||'/%')", [v], |r| r.get(0))?;
+                    let known: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM collections WHERE instr(lower(name)||'/',?1||'/')=1)", [v], |r| r.get(0))?;
                     let role = match v.as_str() {
                         "inbox" => Some("inbox"),
                         "sent" => Some("sent"),
@@ -88,7 +88,7 @@ impl Store {
                     args.push(Value::Text(v.clone()));
                     let n = args.len();
                     cond.push(format!(
-                        "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box) WHERE (m2.a,m2.entry)=(e.a,e.id) AND (lower(b.name)=?{n} OR lower(b.name) LIKE ?{n}||'/%'{}))",
+                        "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box) WHERE (m2.a,m2.entry)=(e.a,e.id) AND (instr(lower(b.name)||'/',?{n}||'/')=1{}))",
                         role.map(|r| format!(" OR b.role='{r}'")).unwrap_or_default()
                     ));
                 }
@@ -427,6 +427,35 @@ mod tests {
         assert_eq!(page.total, 1);
         assert!(!page.capped);
         assert!(page.next.is_none());
+        drop(store);
+        let _gone = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_names_are_literal_in_mail_and_file_search() -> Result<()> {
+        let (dir, store) = setup()?;
+        account(&store.db, A)?;
+        for (row, name) in [(1, "R_D"), (2, "R_D/2026"), (3, "R&D/2026"), (4, "50%/2026"), (5, "500/2026")] {
+            // One message and one file per mailbox.
+            store.db.execute("INSERT INTO collections VALUES(?1,?2,?2,'custom')", params![A, name])?;
+            conversation(&store.db, name, name, row)?;
+            entry(&store.db, row, name, name, "Ana", "ana@x.test", row)?;
+            part(&store.db, name, "1", "text/plain", Some("report.txt"), 1)?;
+            store.db.execute("INSERT INTO memberships VALUES(?1,?2,?2)", params![A, name])?;
+        }
+        for (query, expected) in [("in:r_d", vec!["R_D/2026", "R_D"]), ("label:50%", vec!["50%/2026"])] {
+            let p = parse(query, 0, 0);
+            let mail = store.search_all(&p, "@everywhere", 0)?;
+            assert!(mail.rejected.is_empty());
+            assert_eq!(mail.hits.iter().map(|h| h.conversation.as_str()).collect::<Vec<_>>(), expected, "{query}");
+            let files = store.files_page(&p, "@everywhere", None, None, 10, true)?;
+            assert_eq!(files.files.iter().map(|f| f.message.as_str()).collect::<Vec<_>>(), expected, "{query}");
+        }
+        let p = parse("in:r%d", 0, 0);
+        let unknown = store.search_all(&p, "@everywhere", 0)?;
+        assert_eq!(unknown.rejected, [("in:r%d".to_owned(), "noSuchMailbox")]);
+        assert_eq!(store.files_page(&p, "@everywhere", None, None, 10, true)?.total, 5);
         drop(store);
         let _gone = std::fs::remove_dir_all(&dir);
         Ok(())
